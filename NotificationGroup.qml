@@ -14,7 +14,7 @@ Item {
     width: ListView.view.width
     height: backgroundRect.height // Tracks the background height for smooth sliding
     
-    Behavior on height { NumberAnimation { duration: 300; easing.type: Easing.OutQuart } }
+    Behavior on height { enabled: !GameModeService.active; NumberAnimation { duration: 300; easing.type: Easing.OutQuart } }
 
     function resolveImage(imageStr, iconStr) {
         let src = imageStr ? imageStr.toString() : (iconStr ? iconStr.toString() : "");
@@ -88,7 +88,7 @@ Item {
                     border.color: Colors.border
                     border.width: 1
                     radius: 12
-                    Behavior on color { ColorAnimation { duration: 100 } }
+                    Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 100 } }
                     
                     Row {
                         id: expandRow
@@ -126,7 +126,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     radius: 6
                     color: closeGroupMouse.containsMouse ? Colors.workspaceactive : "transparent"
-                    Behavior on color { ColorAnimation { duration: 100 } }
+                    Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 100 } }
 
                     Text {
                         anchors.centerIn: parent
@@ -162,7 +162,7 @@ Item {
                 opacity: root.expanded ? 1 : 0
                 clip: true
                 
-                Behavior on opacity { NumberAnimation { duration: 200 } }
+                Behavior on opacity { enabled: !GameModeService.active; NumberAnimation { duration: 200 } }
 
                 Repeater {
                     model: groupData.notifications // Always feed data, we hide the parent wrapper
@@ -200,7 +200,7 @@ Item {
                             color: Colors.workspaceactive
                             opacity: groupMouse.containsMouse ? 0.10 : 0
                             radius: 8
-                            Behavior on opacity { NumberAnimation { duration: 150 } }
+                            Behavior on opacity { enabled: !GameModeService.active; NumberAnimation { duration: 150 } }
                         }
 
                         Rectangle {
@@ -218,12 +218,7 @@ Item {
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
-                                let appName = groupItemDelegate.currentNotif.appName;
-                                if (appName) {
-                                    let safeName = appName.replace(/ /g, '.*');
-                                    let cmd = `hyprctl dispatch "hl.dsp.focus({ window = 'class:(?i).*${safeName}.*' })" || hyprctl dispatch "hl.dsp.focus({ window = 'title:(?i).*${safeName}.*' })"`;
-                                    Quickshell.execDetached({ command: ["bash", "-c", cmd] });
-                                }
+                                NotificationManager.focusNotificationApp(groupItemDelegate.currentNotif.appName);
 
                                 if (groupItemDelegate.defaultAction) {
                                     NotificationManager.attemptInvokeAction(groupItemDelegate.currentNotif.id, groupItemDelegate.defaultAction.identifier);
@@ -308,7 +303,7 @@ Item {
                                             anchors.verticalCenter: parent.verticalCenter
                                             radius: 4
                                             color: closeIndMouse.containsMouse ? Colors.workspaceactive : "transparent"
-                                            Behavior on color { ColorAnimation { duration: 100 } }
+                                            Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 100 } }
                         
                                             Text {
                                                 anchors.centerIn: parent
@@ -387,15 +382,8 @@ Item {
 
                                     onAccepted: {
                                         if (text.trim() !== "") {
-                                            // 1. Force the signal onto the bus manually (Bulletproof bypass)
-                                            let safeText = text.replace(/"/g, '\\"');
-                                            let dbusCmd = `dbus-send --session --type=signal / org.freedesktop.Notifications.NotificationReplied uint32:${groupItemDelegate.currentNotif.id} string:"${safeText}"`;
-                                            Quickshell.execDetached({ command: ["bash", "-c", dbusCmd] });
-
-                                            // 2. Clear the input box 
+                                            NotificationManager.sendInlineReply(groupItemDelegate.currentNotif.id, text);
                                             replyInput.text = "";
-
-                                            // 3. Instantly dismiss the notification
                                             NotificationManager.discardNotification(groupItemDelegate.currentNotif.id);
                                         }
                                     }
@@ -420,7 +408,7 @@ Item {
                                         border.color: Colors.border
                                         border.width: 1
                                         radius: 6
-                                        Behavior on color { ColorAnimation { duration: 100 } }
+                                        Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 100 } }
 
                                         Text {
                                             anchors.centerIn: parent

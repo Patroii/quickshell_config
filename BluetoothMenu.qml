@@ -55,7 +55,7 @@ Rectangle {
                     RotationAnimation on rotation {
                         loops: Animation.Infinite
                         from: 0; to: 360; duration: 1000
-                        running: scanBtn.isScanning
+                        running: scanBtn.isScanning && !GameModeService.active
                         
                         onRunningChanged: {
                             if (!running) scanIcon.rotation = 0;
@@ -264,7 +264,7 @@ Rectangle {
                 }
                 
                 Text {
-                    text: "Bluetooth is turned off"
+                    text: Bluetooth.defaultAdapter ? "Bluetooth is turned off" : "No Bluetooth adapter found"
                     color: Colors.text
                     opacity: 0.6
                     font.pixelSize: 13

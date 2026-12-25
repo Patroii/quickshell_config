@@ -5,41 +5,82 @@ import Quickshell.Wayland
 import Quickshell.Services.Notifications
 import "./notification_utils.js" as NotificationUtils
 
-PanelWindow {
+Item {
     id: popupWindow
-    
-    // 💡 THE FIX: Explicitly receive the screen from the parent Loader
-    property var targetScreen
-    screen: targetScreen
 
-    WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.namespace: "popups"
-
-    WlrLayershell.keyboardFocus: popupHover.hovered ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
-
-    HoverHandler {
-        id: popupHover
-    }
-    
-    
-    property bool isBarVisible: true 
-    
+    required property ShellScreen targetScreen
+    property string position: "top-right"
+    property Item attachmentSurface: null
     property int dropdownOffset: 0
+    property bool allowKeyboardFocus: true
+    property bool readyForPopups: false
 
-    anchors { top: true; right: true }
-    
-    margins { 
-        top: dropdownOffset 
-        right: 7 
+    Component.onCompleted: Qt.callLater(() => {
+        if (popupWindow) popupWindow.readyForPopups = true;
+    })
+
+    readonly property bool attached: attachmentSurface !== null
+    readonly property bool bottomAligned: position.startsWith("bottom")
+    readonly property bool leftAligned: position.endsWith("left")
+    readonly property bool rightAligned: position.endsWith("right")
+    readonly property real preferredWidth: Math.min(348, Math.max(0, (targetScreen?.width ?? 0) - 16))
+    readonly property real edgeInset: attachmentSurface?.edgeInset ?? 0
+    readonly property int strokeWidth: GameModeService.active ? 1 : 2
+    readonly property int shoulderSize: GameModeService.active ? 0 : 8
+    readonly property int shoulderDepth: GameModeService.active ? 0 : 8
+    readonly property int shoulderCount: leftAligned || rightAligned ? 1 : 2
+    readonly property real attachedWidth: preferredWidth + shoulderCount * shoulderSize
+    readonly property real attachedInsets: shoulderCount * edgeInset
+    readonly property bool hasNotifications: NotificationManager.popupList.length > 0
+    readonly property Item inputItem: attached && visualBox.visible ? popupHitArea : null
+    readonly property real attachmentBarWidth: attached
+        ? attachmentSurface.restingWidth + Math.max(0, attachedWidth + attachedInsets - attachmentSurface.restingWidth) * revealProgress
+        : 0
+    property real fullHeight: 120
+    property real revealProgress: hasNotifications && popupListView.contentHeight > 0 ? 1 : 0
+
+    Behavior on revealProgress {
+        enabled: !GameModeService.active
+        NumberAnimation { duration: 200; easing.type: Easing.OutQuart }
     }
 
-    Behavior on margins.top { NumberAnimation { duration: 300; easing.type: Easing.OutQuart } }
+    Binding on fullHeight {
+        value: popupListView.contentHeight + popupListView.y + 10
+        when: popupWindow.hasNotifications && popupListView.contentHeight > 0
+        restoreMode: Binding.RestoreNone
+    }
 
-    width: 348
-    height: visualBox.height
-    color: "transparent"
-    
-    property bool hasNotifications: NotificationManager.popupList.length > 0
+    PanelWindow {
+        id: detachedWindow
+        screen: popupWindow.targetScreen
+        visible: !popupWindow.attached && popupWindow.revealProgress > 0
+        exclusionMode: ExclusionMode.Normal
+        anchors {
+            top: !popupWindow.bottomAligned
+            bottom: popupWindow.bottomAligned
+            left: popupWindow.leftAligned
+            right: popupWindow.rightAligned
+        }
+        margins {
+            top: 8 + popupWindow.dropdownOffset
+            bottom: 8
+            left: 8
+            right: 8
+        }
+        implicitWidth: popupWindow.preferredWidth
+        implicitHeight: Math.ceil(visualBox.height)
+        color: "transparent"
+
+        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.namespace: "popups"
+        WlrLayershell.keyboardFocus: popupWindow.allowKeyboardFocus && popupHover.hovered
+            ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+
+        Behavior on margins.top {
+            enabled: !GameModeService.active && detachedWindow.visible
+            NumberAnimation { duration: 300; easing.type: Easing.OutQuart }
+        }
+    }
 
     // --- Image Resolver ---
     function resolveImage(imageStr, iconStr) {
@@ -50,101 +91,77 @@ PanelWindow {
         return "image://theme/" + src;
     }
 
-    // --- Safe Timeout Engine ---
-    property var popupTracker: ({})
-    Timer {
-        id: masterTimer
-        interval: 200
-        running: hasNotifications
-        repeat: true
-        onTriggered: {
-            let now = Date.now();
-            let changed = false;
-            let currentIds = {};
-
-            NotificationManager.popupList.forEach(notif => {
-                currentIds[notif.id] = true;
-                if (notif.timer && notif.timer.running) notif.timer.stop();
-                if (popupTracker[notif.id] === undefined) popupTracker[notif.id] = { start: now, hovered: false };
-
-                let state = popupTracker[notif.id];
-                if (state.hovered) {
-                    state.start += 200; 
-                    return;
-                }
-
-                let timeout = 6000; 
-                if (notif.notification) {
-                    let urg = notif.notification.urgency;
-                    let expireMs = notif.notification.expireTimeout;
-
-                    if (expireMs !== undefined && expireMs >= 0) {
-                        timeout = expireMs; 
-                    } 
-                    else {
-                        if (urg === NotificationUrgency.Critical) timeout = 0; 
-                        else if (urg === NotificationUrgency.Low) timeout = 5000; 
-                    }
-                }
-                if (timeout > 0 && (now - state.start) >= timeout) {
-                    notif.popup = false;
-                    changed = true;
-                }
-            });
-
-            for (let id in popupTracker) {
-                if (!currentIds[id]) delete popupTracker[id];
-            }
-
-            if (changed) NotificationManager.triggerListChange();
-        }
-    }
-
-    // --- MAIN VISUAL BOX ---
-    Rectangle {
+    Item {
         id: visualBox
-        width: parent.width
-        // Box snaps instantly to avoid lag, animations handle the visual drop
-        height: hasNotifications ? popupListView.contentHeight + 10 + (popupWindow.isBarVisible ? 0 : 10) : 0
-        opacity: hasNotifications ? 1 : 0
-        color: Colors.background 
-        border.color: Colors.border
-        border.width: 2
-        radius: 12
-        clip: true
-        
-        // Removed Behavior on height to completely eliminate layout thrashing lag
-        Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutQuad } }
 
-        // Seamless Bridge (Reverted to perfectly mask top border)
+        readonly property bool joinsLeftCorner: popupWindow.attached && popupWindow.leftAligned
+        readonly property bool joinsRightCorner: popupWindow.attached && popupWindow.rightAligned
+        readonly property real leftContentInset: popupWindow.attached && !joinsLeftCorner
+            ? Math.min(popupWindow.shoulderSize + 10, width / 4) : 10
+        readonly property real rightContentInset: popupWindow.attached && !joinsRightCorner
+            ? Math.min(popupWindow.shoulderSize + 10, width / 4) : 10
+
+        parent: popupWindow.attachmentSurface ?? detachedWindow.contentItem
+        width: popupWindow.attached ? Math.min(popupWindow.attachedWidth, Math.max(0, parent.width - popupWindow.attachedInsets))
+            : popupWindow.preferredWidth
+        x: !popupWindow.attached || joinsLeftCorner ? 0
+            : joinsRightCorner ? parent.width - width
+            : (parent.width - width) / 2
+        y: popupWindow.attached ? -popupWindow.strokeWidth : 0
+        height: popupWindow.fullHeight * popupWindow.revealProgress
+        visible: height > 0
+        clip: true
+
+        HoverHandler { id: popupHover }
+
+        Item {
+            id: popupHitArea
+            x: attachedOutline.leftShoulder
+            width: parent.width - x - attachedOutline.rightShoulder
+            height: parent.height
+        }
+
         Rectangle {
-            id: seamlessBridge
-            visible: popupWindow.hasNotifications && popupWindow.isBarVisible && popupWindow.dropdownOffset === 0
-            x: 0; y: 0; width: parent.width; height: 12 
+            anchors.fill: parent
+            visible: !popupWindow.attached
             color: Colors.background
-            Rectangle { x: 0; y: 0; width: 2; height: 12; color: Colors.border }
-            Rectangle { x: parent.width - 2; y: 0; width: 2; height: 12; color: Colors.border }
+            border.color: Colors.border
+            border.width: popupWindow.strokeWidth
+            radius: GameModeService.active ? 0 : Math.min(12, parent.height / 2)
+        }
+
+        BarAttachmentShape {
+            id: attachedOutline
+            anchors.fill: parent
+            visible: popupWindow.attached
+            strokeWidth: popupWindow.strokeWidth
+            shoulderRadius: popupWindow.shoulderSize
+            shoulderDepth: popupWindow.shoulderDepth
+            bottomRadius: GameModeService.active ? 0 : 12
+            joinsLeftCorner: visualBox.joinsLeftCorner
+            joinsRightCorner: visualBox.joinsRightCorner
         }
 
         ListView {
             id: popupListView
-            anchors.fill: parent
-            anchors.leftMargin: 10
-            anchors.rightMargin: 10
-            anchors.topMargin: popupWindow.isBarVisible ? 0 : 10
-            anchors.bottomMargin: 10
+            x: visualBox.leftContentInset
+            y: popupWindow.attached ? popupWindow.shoulderDepth + 6 : 10
+            width: Math.max(0, parent.width - x - visualBox.rightContentInset)
+            height: Math.max(0, popupWindow.fullHeight - y - 10)
             spacing: 5
             
             interactive: false 
-            model: NotificationManager.popupList
+            model: popupWindow.readyForPopups ? NotificationManager.popupList : []
             verticalLayoutDirection: ListView.BottomToTop
             
             displaced: Transition {
+                enabled: !GameModeService.active
                 NumberAnimation { properties: "y"; duration: 200; easing.type: Easing.OutQuart }
             }
             
             // Fast slide-down effect on the items instead of animating the box
             add: Transition {
+                enabled: !GameModeService.active
                 ParallelAnimation {
                     NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 200 }
                     NumberAnimation { property: "y"; from: -20; duration: 250; easing.type: Easing.OutQuart }
@@ -152,6 +169,7 @@ PanelWindow {
             }
             
             remove: Transition {
+                enabled: !GameModeService.active
                 ParallelAnimation {
                     NumberAnimation { property: "opacity"; to: 0; duration: 150 }
                     NumberAnimation { property: "scale"; to: 0.95; duration: 150 }
@@ -188,31 +206,23 @@ PanelWindow {
                 HoverHandler {
                     id: delegateHover
                     cursorShape: Qt.PointingHandCursor
-                    onHoveredChanged: {
-                        if (popupWindow.popupTracker[notifDelegate.currentNotif.id]) {
-                            popupWindow.popupTracker[notifDelegate.currentNotif.id].hovered = hovered;
-                        }
-                    }
+                    onHoveredChanged: NotificationManager.setPopupHovered(notifDelegate.currentNotif, hovered)
                 }
+                Component.onDestruction: NotificationManager.setPopupHovered(currentNotif, false)
 
                 Rectangle {
                     id: notifCard
                     anchors.fill: parent
                     color: delegateHover.hovered ? Qt.rgba(Colors.text.r, Colors.text.g, Colors.text.b, 0.05) : "transparent"
                     radius: 8
-                    Behavior on color { ColorAnimation { duration: 100 } }
+                    Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 100 } }
 
                     MouseArea {
                         id: mouseArea
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            let appName = notifDelegate.currentNotif.appName;
-                            if (appName) {
-                                let safeName = appName.replace(/ /g, '.*');
-                                let cmd = `hyprctl dispatch "hl.dsp.focus({ window = 'class:(?i).*${safeName}.*' })" || hyprctl dispatch "hl.dsp.focus({ window = 'title:(?i).*${safeName}.*' })"`;
-                                Quickshell.execDetached({ command: ["bash", "-c", cmd] });
-                            }
+                            NotificationManager.focusNotificationApp(notifDelegate.currentNotif.appName);
 
                             if (notifDelegate.defaultAction) {
                                 NotificationManager.attemptInvokeAction(notifDelegate.currentNotif.id, notifDelegate.defaultAction.identifier);
@@ -290,7 +300,7 @@ PanelWindow {
                                         height: 20
                                         radius: 4
                                         color: closeMouseArea.containsMouse ? Colors.text : "transparent"
-                                        Behavior on color { ColorAnimation { duration: 100 } }
+                                        Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 100 } }
 
                                         Text {
                                             anchors.centerIn: parent
@@ -386,9 +396,7 @@ PanelWindow {
 
                                 onAccepted: {
                                     if (text.trim() !== "") {
-                                        let safeText = text.replace(/"/g, '\\"');
-                                        let dbusCmd = `dbus-send --session --type=signal / org.freedesktop.Notifications.NotificationReplied uint32:${notifDelegate.currentNotif.id} string:"${safeText}"`;
-                                        Quickshell.execDetached({ command: ["bash", "-c", dbusCmd] });
+                                        NotificationManager.sendInlineReply(notifDelegate.currentNotif.id, text);
                                         replyInput.text = "";
                                         NotificationManager.discardNotification(notifDelegate.currentNotif.id);
                                     }
@@ -415,7 +423,7 @@ PanelWindow {
                                     border.color: Colors.border
                                     border.width: 1
                                     radius: 6
-                                    Behavior on color { ColorAnimation { duration: 100 } }
+                                    Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 100 } }
 
                                     Row {
                                         spacing: 6
@@ -436,7 +444,7 @@ PanelWindow {
                                             color: actionMouseArea.containsMouse ? Colors.background : Colors.text
                                             font.pixelSize: 12
                                             font.bold: true
-                                            Behavior on color { ColorAnimation { duration: 100 } }
+                                            Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 100 } }
                                         }
                                     }
                                     

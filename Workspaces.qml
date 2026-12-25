@@ -5,7 +5,8 @@ import QtQuick
 Row {
     spacing: 3
     property bool isGameMode: false
-    property var extraWorkspaces: Hyprland.workspaces.values.filter(w => w.id > 5)
+    property int visibleworkspaces: 5
+    property var extraWorkspaces: Hyprland.workspaces.values.filter(w => w.id > visibleworkspaces)
 
     Rectangle {
         id: pillBackground
@@ -31,10 +32,10 @@ Row {
             id: innerRow
             anchors.centerIn: parent
             spacing: 3
-
+            
             // Always show workspaces 1-5
             Repeater {
-                model: 5
+                model: visibleworkspaces
 
                 Rectangle {
                     id: wsButtonStatic
@@ -56,7 +57,7 @@ Row {
                         if (isEmpty) return Colors.workspaceempty;
                         return Colors.workspace;
                     }
-
+                    
                     Behavior on color {enabled: !isGameMode; ColorAnimation { duration: 300 } }
                     Behavior on width {enabled: !isGameMode; NumberAnimation { duration: 200 } }
 
@@ -102,8 +103,8 @@ Row {
                         anchors.fill: parent
                         hoverEnabled: true 
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: Hyprland.dispatch("hl.dsp.focus({ workspace = '" + wsId + "' })")
-                        
+                        // Fix: change wsId to ws.id
+                        onClicked: Hyprland.dispatch("hl.dsp.focus({ workspace = '" + ws.id + "' })")
                     }
                 }
             }
