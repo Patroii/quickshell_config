@@ -9,8 +9,9 @@ Item {
     implicitWidth: trayContentRow.width + 8
     implicitHeight: 24
     readonly property int itemCount: trayRepeater.count
-    required property var menuHandler
+    signal menuRequested(var trayItem)
     property bool traytooltip: true
+    property bool noSpacer: false
     property Item hoveredItem: null
     property string hoveredTitle: ""
 
@@ -20,6 +21,7 @@ Item {
         color: '#00040e0d'
         radius: 5
         Rectangle {
+            visible: !noSpacer
             implicitWidth: 2
             implicitHeight: 13
             radius: 1
@@ -93,13 +95,13 @@ Item {
                 onClicked: (mouse) => {
                     if (mouse.button === Qt.LeftButton) {
                         if (modelData.onlyMenu && modelData.hasMenu) {
-                            trayContainerWrapper.menuHandler.toggleTrayMenu(modelData);
+                            trayContainerWrapper.menuRequested(modelData);
                         } else {
                             modelData.activate();
                         }
                     } else if (mouse.button === Qt.RightButton) {
                         if (modelData.hasMenu) {
-                            trayContainerWrapper.menuHandler.toggleTrayMenu(modelData);
+                            trayContainerWrapper.menuRequested(modelData);
                         }
                     }
                     mouse.accepted = true;
@@ -113,6 +115,5 @@ Item {
         targetItem: trayContainerWrapper.hoveredItem || trayContainerWrapper
         active: trayContainerWrapper.hoveredItem !== null && traytooltip
         text: trayContainerWrapper.hoveredTitle
-        topMargin: 22
     }
 }

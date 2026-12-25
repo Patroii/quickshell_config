@@ -8,12 +8,12 @@ Item {
     
     property bool isOpen: false
     signal closeRequested()
+    signal openSettingsRequested()
 
     property int selectedIndex: 0
     property string currentMenuId: "menu_main"
     
     // Status trackers for the dynamic tags
-    property string statGamemode: "[Checking...]"
     property string statRec: "[Checking...]"
     property string statPrivacy: "[Checking...]"
     property string statLayoutWs: ""
@@ -31,6 +31,7 @@ Item {
             { name: "Open Recordings", iconStr: "", action: "open_rec" },
             { name: "OCR", iconStr: "󰊄", action: "ocr" },
             { name: "Color Picker", iconStr: "", action: "menu_colorpicker" },
+            { name: "Feature Settings", iconStr: "", action: "settings" },
             { name: "Pomodoro", iconStr: "⏱", action: "pomodoro" }
         ],
         "menu_layouts": [
@@ -72,9 +73,6 @@ Item {
     Process {
         id: fetchStatsProcess
         command: ["bash", "-c", `
-            gamemode_char=$(bash ~/.config/Ax-Shell/scripts/gamemode.sh check 2>/dev/null)
-            [[ "$gamemode_char" == "t" ]] && gamemode="[Enabled]" || gamemode="[Disabled]"
-            
             pgrep -f "[g]pu-screen-recorder" >/dev/null && rec="[LIVE]" || rec="[REC]"
             pgrep -f "[p]omodoro.sh" >/dev/null && pomo="[Timer On]" || pomo="[Timer Off]"
             
@@ -85,12 +83,14 @@ Item {
                 privacy="[VISIBLE]"
             fi
             
+            # Reverted to awk to guarantee it catches the correct value
             lay_ws=$(hyprctl activeworkspace | awk '/tiledLayout:/ {print $2}')
+            [[ -z "$lay_ws" ]] && lay_ws="None"
+
             lay_gen=$(hyprctl getoption general:layout -j | jq -r '.str')
             
             cat <<EOF
             {
-                "gamemode": "$gamemode",
                 "rec": "$rec",
                 "privacy": "$privacy",
                 "layout_ws": "$lay_ws",
@@ -103,7 +103,6 @@ EOF
             onStreamFinished: {
                 try {
                     let data = JSON.parse(text);
-                    toolsWindow.statGamemode = data.gamemode;
                     toolsWindow.statRec = data.rec;
                     toolsWindow.statPrivacy = data.privacy;
                     toolsWindow.statLayoutWs = data.layout_ws;
@@ -130,21 +129,30 @@ EOF
             return;
         }
 
+        if (action === "settings") {
+            toolsWindow.openSettingsRequested();
+            return;
+        }
+
+        if (action === "gamemode") {
+            GameModeService.toggle();
+            return;
+        }
+
         let cmd = "";
         
         switch (action) {
-            case "gamemode": cmd = `bash ${scriptsDir}gamemode.sh &`; break;
-            case "privacy": cmd = `hyprctl dispatch setprop active no_screen_share toggle`; break;
+            case "privacy": cmd = `hyprctl dispatch 'hl.dsp.window.set_prop({ window = "active", prop = "no_screen_share", value = "toggle" })'`; break;
             case "screenrecord": cmd = `nohup bash ${scriptsDir}screenrecord.sh > /dev/null 2>&1 & disown`; break;
             case "open_rec": cmd = `xdg-open "\${XDG_VIDEOS_DIR:-$HOME/Videos}/Recordings" &`; break;
             case "ocr": cmd = `sleep 0.3; bash ${scriptsDir}ocr.sh &`; break;
             case "pomodoro": cmd = `nohup bash ${scriptsDir}pomodoro.sh > /dev/null 2>&1 & disown`; break;
             
-            case "lay_dwindle": cmd = `hyprctl keyword workspace "$(hyprctl -j activeworkspace | jq '.id')", layout:dwindle`; break;
-            case "lay_scrolling": cmd = `hyprctl keyword workspace "$(hyprctl -j activeworkspace | jq '.id')", layout:scrolling`; break;
-            case "lay_master": cmd = `hyprctl keyword workspace "$(hyprctl -j activeworkspace | jq '.id')", layout:master`; break;
-            case "lay_monocle": cmd = `hyprctl keyword workspace "$(hyprctl -j activeworkspace | jq '.id')", layout:monocle`; break;
-            case "lay_general": cmd = `hyprctl keyword general:layout "${toolsWindow.statLayoutWs}"`; break;
+            case "lay_dwindle": cmd = `ws=$(hyprctl activeworkspace -j | jq -r .id) && hyprctl eval "hl.workspace_rule({ workspace = '$ws', layout = 'dwindle' })"`; break;
+            case "lay_scrolling": cmd = `ws=$(hyprctl activeworkspace -j | jq -r .id) && hyprctl eval "hl.workspace_rule({ workspace = '$ws', layout = 'scrolling' })"`; break;
+            case "lay_master": cmd = `ws=$(hyprctl activeworkspace -j | jq -r .id) && hyprctl eval "hl.workspace_rule({ workspace = '$ws', layout = 'master' })"`; break;
+            case "lay_monocle": cmd = `ws=$(hyprctl activeworkspace -j | jq -r .id) && hyprctl eval "hl.workspace_rule({ workspace = '$ws', layout = 'monocle' })"`; break;
+            case "lay_general": cmd = `hyprctl eval "hl.config({ general = { layout = '${toolsWindow.statLayoutWs}' } })"`; break;
             
             case "ss_folder": cmd = `xdg-open "\${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots" &`; break;
             case "ss_region": cmd = `sleep 0.3; bash ${scriptsDir}screenshot.sh s &`; break;
@@ -210,7 +218,7 @@ EOF
             border.color: Colors.border
             border.width: 1
             
-            Behavior on color { ColorAnimation { duration: 150 } }
+            Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 150 } }
 
             Row {
                 anchors.fill: parent
@@ -222,7 +230,7 @@ EOF
                     font.pixelSize: 18
                     color: (toolMouseArea.containsMouse || toolsList.currentIndex === index) ? Colors.background : Colors.text
                     anchors.verticalCenter: parent.verticalCenter
-                    Behavior on color { ColorAnimation { duration: 150 } }
+                    Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 150 } }
                 }
                 
                 Text {
@@ -231,14 +239,17 @@ EOF
                     font.bold: true
                     color: (toolMouseArea.containsMouse || toolsList.currentIndex === index) ? Colors.background : Colors.text
                     anchors.verticalCenter: parent.verticalCenter
-                    Behavior on color { ColorAnimation { duration: 150 } }
+                    Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 150 } }
                 }
             }
 
             // 🚀 THE FIX: QML dynamically evaluates this natively based on the action ID!
             Text {
                 text: {
-                    if (modelData.action === "gamemode") return toolsWindow.statGamemode;
+                    if (modelData.action === "gamemode") {
+                        if (GameModeService.busy) return "[Updating...]";
+                        return GameModeService.active ? "[Enabled]" : "[Disabled]";
+                    }
                     if (modelData.action === "screenrecord") return toolsWindow.statRec;
                     if (modelData.action === "privacy") return toolsWindow.statPrivacy;
                     if (modelData.action === "pomodoro") return toolsWindow.statPomodoro;
@@ -254,7 +265,7 @@ EOF
                 anchors.right: parent.right
                 anchors.rightMargin: 15
                 anchors.verticalCenter: parent.verticalCenter
-                Behavior on color { ColorAnimation { duration: 150 } }
+                Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 150 } }
             }
 
             MouseArea {

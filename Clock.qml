@@ -4,15 +4,26 @@ import Quickshell
 Text {
     id: root
     
-    // --- STATE TRACKING ---
-    property bool showSeconds: false
-    property bool tooltip: true
+    property bool activeMonitor: true
+    property bool use24Hour: activeMonitor ? SettingsService.activeClockUse24Hour : SettingsService.inactiveClockUse24Hour
+    property bool defaultShowSeconds: activeMonitor ? SettingsService.activeClockShowSeconds : SettingsService.inactiveClockShowSeconds
+    property bool showDate: activeMonitor ? SettingsService.activeClockShowDate : SettingsService.inactiveClockShowDate
+    property bool detailsOnClick: activeMonitor ? SettingsService.activeClockShowDetailsOnClick : SettingsService.inactiveClockShowDetailsOnClick
+    property bool compact: false
+    readonly property bool showDetails: !isDropdownOpen && !compact
+    readonly property bool clickedDetailsVisible: !(defaultShowSeconds && showDate)
+    readonly property bool showSeconds: !GameModeService.active && showDetails
+        && (showTemporaryDetails ? clickedDetailsVisible : defaultShowSeconds)
+    readonly property bool showCalendarDate: showDetails && (showTemporaryDetails ? clickedDetailsVisible : showDate)
+    readonly property bool canToggleDetails: detailsOnClick && showDetails
+    property bool showTemporaryDetails: false
     property bool isDropdownOpen: false
+    onActiveMonitorChanged: showTemporaryDetails = false
+    onDetailsOnClickChanged: if (!detailsOnClick) showTemporaryDetails = false
     onIsDropdownOpenChanged: {
-        if (isDropdownOpen) {
-            root.showSeconds = false
-        }
+        if (isDropdownOpen) showTemporaryDetails = false;
     }
+
     // Provides the time data
     SystemClock {
         id: clock
@@ -22,16 +33,34 @@ Text {
         precision: root.showSeconds ? SystemClock.Seconds : SystemClock.Minutes
     }    
     
-    text: Qt.formatDateTime(clock.date, root.showSeconds ? "dddd, MMMM dd, yyyy (hh:mm:ss)" : "hh:mm")
+    text: {
+        const timeFormat = root.use24Hour ? "HH:mm" : "h:mm";
+        return Qt.formatDateTime(clock.date,
+            (root.showCalendarDate ? "ddd, d MMM · " : "") + timeFormat
+            + (root.showSeconds ? ":ss" : "")
+            + (root.use24Hour ? "" : " AP"));
+    }
     color: Colors.text
     font.weight: 600
     font.pixelSize: 13
 
-    // 💡 THE FIX: TapHandler replaces MouseArea. It handles the click in C++ 
-    // without creating a physical, invisible box in the Scene Graph!
     TapHandler {
-        acceptedButtons: Qt.LeftButton 
-        onTapped: root.showSeconds = !root.showSeconds
+        enabled: root.canToggleDetails
+        acceptedButtons: Qt.LeftButton
+        onTapped: {
+            root.showTemporaryDetails = !root.showTemporaryDetails;
+        }
     }
 
+    HoverHandler {
+        id: hover
+        enabled: root.canToggleDetails
+        cursorShape: Qt.PointingHandCursor
+    }
+
+    BarToolTip {
+        targetItem: root
+        active: root.canToggleDetails && hover.hovered
+        text: "Left Click to toggle seconds and date"
+    }
 }

@@ -31,25 +31,12 @@ Item {
     function executeSelected(index) {
         if (index >= 0 && index < powerModel.length) {
             let action = powerModel[index].action;
-            
-            // 🚀 INIT SYSTEM DETECTION & UNIVERSAL COMMANDS: 
-            let bashCmd = "INIT=$(ps -p 1 -o comm= | tr -d '\\n')\n" +
-                          "if [ \"$INIT\" = \"systemd\" ]; then\n" +
-                          "  CMD_PWR=\"systemctl poweroff\"\n" +
-                          "  CMD_RBT=\"systemctl reboot\"\n" +
-                          "  CMD_SUS=\"systemctl suspend\"\n" +
-                          "else\n" +
-                          "  # Dinit / OpenRC / Runit fallback using elogind or standard binaries\n" +
-                          "  CMD_PWR=\"loginctl poweroff || poweroff\"\n" +
-                          "  CMD_RBT=\"loginctl reboot || reboot\"\n" +
-                          "  CMD_SUS=\"loginctl suspend\"\n" +
-                          "fi\n" +
-                          "\n" +
-                          "case \"" + action + "\" in\n" +
-                          "  \"suspend\") eval $CMD_SUS ;;\n" +
-                          "  \"poweroff\") hyprshutdown -t 'Shutting down...' --post-cmd \"$CMD_PWR\" ;;\n" +
-                          "  \"reboot\") hyprshutdown -t 'Restarting...' --post-cmd \"$CMD_RBT\" ;;\n" +
-                          "  \"lock\") loginctl lock-session ;;\n" +
+
+            let bashCmd = "case \"" + action + "\" in\n" +
+                          "  \"suspend\") loginctl suspend ;;\n" +
+                          "  \"poweroff\") hyprshutdown -t 'Shutting down...' --post-cmd 'loginctl poweroff' ;;\n" +
+                          "  \"reboot\") hyprshutdown -t 'Restarting...' --post-cmd 'loginctl reboot' ;;\n" +
+                          "  \"lock\") touch /tmp/qs_locked ;;\n" +
                           "  \"logout\") hyprshutdown -t 'Logging out...' ;;\n" +
                           "esac";
 
@@ -95,7 +82,7 @@ Item {
                 border.width: 1
                 
                 // 🚀 UI POLISH: Smooth crossfades for the background
-                Behavior on color { ColorAnimation { duration: 150 } }
+                Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 150 } }
 
                 Row {
                     anchors.fill: parent
@@ -110,7 +97,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         
                         // 🚀 UI POLISH: Smooth crossfades for the text
-                        Behavior on color { ColorAnimation { duration: 150 } }
+                        Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 150 } }
                     }
                     
                     Text {
@@ -120,7 +107,7 @@ Item {
                         color: (powerMouseArea.containsMouse || powerWindow.selectedIndex === index) ? Colors.background : Colors.text
                         anchors.verticalCenter: parent.verticalCenter
                         
-                        Behavior on color { ColorAnimation { duration: 150 } }
+                        Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 150 } }
                     }
                 }
 
@@ -129,9 +116,6 @@ Item {
                     anchors.fill: parent
                     hoverEnabled: true
                     onClicked: powerWindow.executeSelected(index)
-                    
-                    // Allow mouse movement to update the keyboard selection state seamlessly
-                    onEntered: powerWindow.selectedIndex = index
                 }
             }
         }

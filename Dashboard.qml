@@ -1,8 +1,9 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Shapes
 import QtQuick.Controls
-import Qt5Compat.GraphicalEffects
 import Quickshell
+import Quickshell.Widgets
 import Quickshell.Io
 import Quickshell.Services.Mpris
 import Quickshell.Bluetooth
@@ -12,31 +13,130 @@ import QtCore
 Item {
     id: root
     property bool isOpen: false
+    property var targetScreen: null
+    readonly property string brightnessBus: MonitorBrightness.buses?.[targetScreen?.name] ?? ""
     property bool showBluetoothMenu: false
     property bool showNetworkMenu: false
     property bool showNightLightMenu: false
     signal closeRequested()
+    signal openSettingsRequested()
+
+    function refreshBrightness() {
+        if (!root.isOpen || !root.targetScreen) return;
+        MonitorBrightness.ensureDetected();
+        root.readBrightness();
+    }
+
+    function readBrightness() {
+        if (!root.isOpen || root.brightnessBus === "" || getBrightness.running) return;
+        getBrightness.bus = root.brightnessBus;
+        getBrightness.mapping = MonitorBrightness.buses;
+        getBrightness.running = true;
+    }
+
+    function setMonitorBrightness(value) {
+        if (root.brightnessBus === "") return;
+        setBrightness.command = ["ddcutil", "-b", root.brightnessBus, "--noverify", "setvcp", "10", Math.round(value).toString()];
+        setBrightness.running = true;
+    }
+
+    onIsOpenChanged: if (isOpen) refreshBrightness()
+    onTargetScreenChanged: refreshBrightness()
+    onBrightnessBusChanged: readBrightness()
+
+    Connections {
+        target: MonitorBrightness
+        function onTopologyChanged() { root.refreshBrightness(); }
+    }
 
     Shortcut {
         sequence: "Escape"
         onActivated: root.closeRequested()
     }
 
+    property bool enableBluetooth: SettingsService.enableBluetooth
+    property bool enableNotifications: SettingsService.enableNotifications
+    readonly property bool showSystemStats: SettingsService.enableSystemStats
+    readonly property bool showNetworkMonitor: SettingsService.enableNetworkMonitor
+    readonly property bool showMedia: SettingsService.enableMedia
     // Live metrics properties
     property real cpuUsage: 0
     property real ramUsage: 0
     property real diskUsage: 0
     property real gpuUsage: 0
-    property var prevCpu: [0, 0]
+    property var prevCpu: null
 
-    // 💡 Optimized Single Poll Timer (Queries CPU, RAM, Disk, and GPU all at once)
     Timer {
-        interval: 2500
-        running: root.isOpen
+        interval: SettingsService.statsInterval
+        running: root.isOpen && root.showSystemStats
         repeat: true
         triggeredOnStart: true
         onTriggered: {
-            systemStatsProc.running = true;
+            cpuStats.reload();
+            ramStats.reload();
+            if (gpuStats.path) gpuStats.reload();
+        }
+    }
+
+    Timer {
+        interval: 30000
+        running: root.isOpen && root.showSystemStats
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: diskStats.running = true
+    }
+
+    FileView {
+        id: cpuStats
+        path: "/proc/stat"
+        onLoaded: {
+            const counters = text().split("\n", 1)[0].trim().split(/\s+/).slice(1, 9).map(Number);
+            if (counters.length !== 8 || counters.some(counter => !Number.isFinite(counter))) return;
+            const idle = counters[3] + counters[4];
+            const total = counters.reduce((sum, counter) => sum + counter, 0);
+            if (root.prevCpu && total > root.prevCpu.total) {
+                const percent = 100 * (1 - (idle - root.prevCpu.idle) / (total - root.prevCpu.total));
+                root.cpuUsage = Math.min(100, Math.max(0, Math.round(percent)));
+            }
+            root.prevCpu = { idle, total };
+        }
+    }
+
+    FileView {
+        id: ramStats
+        path: "/proc/meminfo"
+        onLoaded: {
+            const contents = text();
+            const total = Number(contents.match(/^MemTotal:\s+(\d+)/m)?.[1]);
+            const available = Number(contents.match(/^MemAvailable:\s+(\d+)/m)?.[1]);
+            if (total > 0 && Number.isFinite(available))
+                root.ramUsage = Math.round(100 * (total - available) / total);
+        }
+    }
+
+    Process {
+        running: root.isOpen && root.showSystemStats
+        command: ["sh", "-c", 'for path in /sys/class/drm/card*/device/gpu_busy_percent; do if [ -r "$path" ]; then printf "%s" "$path"; break; fi; done']
+        stdout: StdioCollector { onStreamFinished: gpuStats.path = text }
+    }
+
+    FileView {
+        id: gpuStats
+        preload: path !== ""
+        onLoaded: {
+            const usage = Number(text().trim());
+            if (Number.isFinite(usage)) root.gpuUsage = Math.min(100, Math.max(0, usage));
+        }
+    }
+
+    Process {
+        id: diskStats
+        command: ["df", "-P", "/"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const used = text.match(/\s(\d+)%\s+\/\s*$/);
+                if (used) root.diskUsage = Number(used[1]);
+            }
         }
     }
 
@@ -61,94 +161,6 @@ Item {
             }
         }
     }
-    Process {
-        id: getGameState
-        command: ["bash", "-c", "bash ~/.config/Ax-Shell/scripts/gamemode.sh check"]
-        running: root.isOpen 
-        stdout: StdioCollector {
-            onStreamFinished: {
-                quickSettings.gameOn = (text.trim() === "t");
-            }
-        }
-    }
-
-    Process {
-        id: systemStatsProc
-        command: ["python3", "-c", "
-            import glob
-
-            # 1. CPU usage via /proc/stat
-            try:
-                with open('/proc/stat', 'r') as f:
-                    fields = [int(x) for x in f.readline().split()[1:]]
-                    idle = fields[3] + fields[4]
-                    total = sum(fields)
-                    print(f'CPU {idle} {total}')
-            except Exception:
-                pass
-
-            # 2. RAM usage via /proc/meminfo
-            try:
-                mem = {}
-                with open('/proc/meminfo', 'r') as f:
-                    for line in f:
-                        parts = line.split(':')
-                        if len(parts) == 2:
-                            mem[parts[0].strip()] = int(parts[1].split()[0])
-                total_mem = mem.get('MemTotal', 1)
-                avail_mem = mem.get('MemAvailable', 0)
-                ram_pct = round(((total_mem - avail_mem) / total_mem) * 100)
-                print(f'RAM {ram_pct}')
-            except Exception:
-                pass
-
-            # 3. Disk usage of root partition
-            try:
-                st = __import__('os').statvfs('/')
-                disk_pct = round(((st.f_blocks - st.f_bavail) / st.f_blocks) * 100)
-                print(f'DISK {disk_pct}')
-            except Exception:
-                pass
-
-            # 4. GPU usage for AMD RX 6600
-            try:
-                for path in glob.glob('/sys/class/drm/card*/device/gpu_busy_percent'):
-                    with open(path, 'r') as f:
-                        print(f'GPU {f.read().strip()}')
-                        break
-            except Exception:
-                pass
-            "]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                let lines = text.trim().split('\n');
-                for (let line of lines) {
-                    let parts = line.split(' ');
-                    if (parts.length >= 2) {
-                        let type = parts[0];
-                        if (type === "CPU" && parts.length === 3) {
-                            let idle = parseInt(parts[1]) || 0;
-                            let total = parseInt(parts[2]) || 0;
-                            let diffIdle = idle - root.prevCpu[0];
-                            let diffTotal = total - root.prevCpu[1];
-                            if (diffTotal > 0) {
-                                let usage = 100 - Math.round((diffIdle / diffTotal) * 100);
-                                root.cpuUsage = Math.min(100, Math.max(0, usage));
-                            }
-                            root.prevCpu = [idle, total];
-                        } else if (type === "RAM") {
-                            root.ramUsage = parseInt(parts[1]) || 0;
-                        } else if (type === "DISK") {
-                            root.diskUsage = parseInt(parts[1]) || 0;
-                        } else if (type === "GPU") {
-                            root.gpuUsage = Math.min(100, Math.max(0, parseInt(parts[1]) || 0));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    
     RowLayout {
         anchors.fill: parent
         anchors.margins: 15
@@ -157,6 +169,7 @@ Item {
         // --- COLUMN 2: MEDIA PLAYER ---
         Rectangle {
             id: mediaCard
+            visible: root.showMedia
             Layout.preferredWidth: 240
             Layout.fillHeight: true
             color: "transparent"
@@ -177,32 +190,10 @@ Item {
                 mediaCache.lastPlayer = selectedPlayerName;
             }
 
-            property var validPlayers: {
-                const rawList = Mpris.players.values;
-                if (!rawList) return [];
-                return rawList.filter(p => !p.dbusName.includes("playerctld"));
-            }
-
-            property var player: {
-                if (validPlayers.length === 0) return null;
-
-                // 1. Prioritize the manually selected player (from cache or arrow clicks)
-                if (selectedPlayerName !== "") {
-                    let match = validPlayers.find(p => p.dbusName === selectedPlayerName);
-                    if (match) return match;
-                }
-
-                // 2. If no valid selection exists, default to the currently playing media
-                let playing = validPlayers.find(p => p.isPlaying);
-                if (playing) {
-                    selectedPlayerName = playing.dbusName;
-                    return playing;
-                }
-                
-                // 3. Fallback to the first available player if nothing is playing
-                selectedPlayerName = validPlayers[0].dbusName;
-                return validPlayers[0];
-            }
+            readonly property var validPlayers: root.showMedia ? MediaService.players : []
+            readonly property var player: root.showMedia
+                ? validPlayers.find(player => player.dbusName === selectedPlayerName) ?? MediaService.player
+                : null
 
             function cyclePlayer(direction) {
                 if (validPlayers.length <= 1) return;
@@ -217,8 +208,22 @@ Item {
                 selectedPlayerName = validPlayers[nextIndex].dbusName;
             }
 
-            property real progress: 0
-            property real vinylRotation: 0
+            property real position: 0
+            readonly property real duration: player?.length ?? 0
+            readonly property real progress: duration > 0 ? Math.max(0, Math.min(1, position / duration)) : 0
+
+            onPlayerChanged: updatePosition()
+
+            function updatePosition() {
+                position = player?.position ?? 0;
+            }
+
+            Connections {
+                target: mediaCard.player
+                function onPositionChanged() { mediaCard.updatePosition(); }
+                function onTrackChanged() { mediaCard.updatePosition(); }
+                function onIsPlayingChanged() { mediaCard.updatePosition(); }
+            }
 
             function formatTime(seconds) {
                 if (seconds === undefined || seconds === null || isNaN(seconds)) return "0:00";
@@ -230,29 +235,14 @@ Item {
             }
 
             Timer {
-                id: mediaTimer
-                interval: 250
-                running: root.isOpen && mediaCard.player !== null
+                interval: mediaCard.duration > 0 ? 500 : 1000
+                running: root.isOpen && root.showMedia && (mediaCard.player?.isPlaying ?? false)
                 repeat: true
                 triggeredOnStart: true
-                
-                onTriggered: {
-                    if (mediaCard.player && mediaCard.player.length > 0) {
-                        let newProg = mediaCard.player.position / mediaCard.player.length;
-                        if (newProg !== mediaCard.progress) {
-                            mediaCard.progress = newProg;
-                            mediaCard.vinylRotation = newProg * 360;
-                            progressCanvas.requestPaint();
-                        }
-                    } else {
-                        mediaCard.progress = 0;
-                        mediaCard.vinylRotation = 0;
-                        progressCanvas.requestPaint();
-                    }
-                    timeLabel.text = mediaCard.formatTime(mediaCard.player?.position) + " / " + mediaCard.formatTime(mediaCard.player?.length);
-                }
+                onTriggered: mediaCard.updatePosition()
             }
-            
+
+
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 20
@@ -283,30 +273,11 @@ Item {
                         Layout.preferredWidth: 140
                         Layout.preferredHeight: 140
                         
-                        Canvas {
-                            id: progressCanvas
+                        DashboardRing {
                             anchors.fill: parent
-                            property color trackColor: Colors.border
-                            property color progressColor: Colors.workspaceactive
-                            
-                            onPaint: {
-                                var ctx = getContext("2d");
-                                ctx.clearRect(0, 0, width, height);
-                                
-                                ctx.beginPath();
-                                ctx.arc(width/2, height/2, width/2 - 4, Math.PI * 0.75, Math.PI * 0.25);
-                                ctx.strokeStyle = trackColor;
-                                ctx.lineWidth = 6;
-                                ctx.lineCap = "round";
-                                ctx.stroke();
-                                
-                                ctx.beginPath();
-                                ctx.arc(width/2, height/2, width/2 - 4, Math.PI * 0.75, Math.PI * 0.75 + (mediaCard.progress * Math.PI * 1.5));
-                                ctx.strokeStyle = progressColor;
-                                ctx.lineWidth = 6;
-                                ctx.lineCap = "round";
-                                ctx.stroke();
-                            }
+                            progress: mediaCard.progress
+                            lineWidth: 6
+                            inset: 4
                         }
 
                         Item {
@@ -314,31 +285,43 @@ Item {
                             anchors.centerIn: parent
                             width: 110; height: 110
                             
-                            rotation: mediaCard.vinylRotation
+                            rotation: GameModeService.active ? 0 : mediaCard.progress * 360
 
                             Behavior on rotation {
+                                enabled: !GameModeService.active
                                 NumberAnimation { duration: 250; easing.type: Easing.Linear }
                             }
 
-                            Rectangle { id: artMask; anchors.fill: parent; radius: width/2; visible: false }
-                            
-                            Image {
+                            ClippingRectangle {
                                 anchors.fill: parent
-                                source: mediaCard.player ? mediaCard.player.trackArtUrl : ""
-                                fillMode: Image.PreserveAspectCrop
-                                layer.enabled: true
-                                layer.effect: OpacityMask { maskSource: artMask }
+                                radius: width / 2
+                                color: "transparent"
+
+                                Image {
+                                    id: artImage
+                                    anchors.fill: parent
+                                    Binding on source {
+                                        delayed: true
+                                        value: artContainer.width > 0 && artContainer.height > 0
+                                            ? (mediaCard.player?.trackArtUrl ?? "") : ""
+                                    }
+                                    sourceSize: Qt.size(
+                                        Math.ceil(artContainer.width * Screen.devicePixelRatio),
+                                        Math.ceil(artContainer.height * Screen.devicePixelRatio))
+                                    asynchronous: true
+                                    fillMode: Image.PreserveAspectCrop
+                                }
                                 
                                 Rectangle {
                                     anchors.fill: parent
                                     color: Colors.workspaceactive
-                                    visible: parent.status === Image.Error || parent.source == ""
+                                    visible: !mediaCard.player || artImage.status !== Image.Ready
                                     Text { anchors.centerIn: parent; text: "󰝚"; color: Colors.background; font.pixelSize: 40 }
                                 }
                                 
                                 Rectangle {
                                     anchors.centerIn: parent
-                                    visible: mediaCard.player && parent.status !== Image.Error && parent.source != ""
+                                    visible: mediaCard.player && artImage.status === Image.Ready
                                     width: 14; height: 14; radius: 7
                                     color: Colors.background
                                     opacity: 0.8
@@ -394,6 +377,77 @@ Item {
                 Item { Layout.fillHeight: true }
 
                 RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    visible: mediaCard.player !== null
+                    Text {
+                        text: "󰕾"
+                        color: Colors.text
+                        font.pixelSize: 16
+                    }
+
+                    Slider {
+                        id: playerVolumeSlider
+                        Layout.fillWidth: true
+                        from: 0
+                        to: 1.5
+                        stepSize: 0.01
+                        value: mediaCard.player?.volume ?? 0
+
+                        onMoved: {
+                            if (mediaCard.player) mediaCard.player.volume = value;
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            acceptedButtons: Qt.NoButton
+                            onWheel: (wheel) => {
+                                let delta = wheel.angleDelta.y > 0 ? 0.05 : -0.05;
+                                mediaCard.player.volume = Math.min(1.5, Math.max(0, mediaCard.player.volume + delta));
+                                wheel.accepted = true;
+                            }
+                        } 
+
+                        background: Rectangle {
+                            x: playerVolumeSlider.leftPadding
+                            y: playerVolumeSlider.topPadding + playerVolumeSlider.availableHeight / 2 - height / 2
+                            width: playerVolumeSlider.availableWidth
+                            height: 4
+                            radius: 2
+                            color: Colors.border
+
+                            Rectangle {
+                                width: playerVolumeSlider.visualPosition * parent.width
+                                height: parent.height
+                                radius: 2
+                                color: Colors.workspaceactive
+                                
+                            }
+                            
+                        }
+                        handle: Rectangle {
+                            x: playerVolumeSlider.leftPadding + playerVolumeSlider.visualPosition * (playerVolumeSlider.availableWidth - width)
+                            y: playerVolumeSlider.topPadding + playerVolumeSlider.availableHeight / 2 - height / 2
+                            implicitWidth: 12
+                            implicitHeight: 12
+                            radius: 13
+                            color: Colors.background
+                            border.color: Colors.workspaceactive
+                        }
+ 
+                    
+                    }
+
+                    Text {
+                        text: Math.round((mediaCard.player?.volume ?? 0) * 100) + "%"
+                        color: Colors.text
+                        opacity: 0.7
+                        font.pixelSize: 10
+                        font.weight: Font.Bold
+                        Layout.preferredWidth: 32
+                    }
+                }
+
+                RowLayout {
                     Layout.alignment: Qt.AlignHCenter
                     spacing: 15
                     
@@ -405,10 +459,8 @@ Item {
                         MouseArea { 
                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor; 
                             onClicked: {
-                                if (!mediaCard.player) return;
-                                let nextShuffle = mediaCard.player.shuffle ? "Off" : "On";
-                                Quickshell.execDetached({ command: ["playerctl", "shuffle", nextShuffle] });
-                                mediaCard.player.shuffle = !mediaCard.player.shuffle;
+                                const player = mediaCard.player;
+                                if (player?.canControl && player.shuffleSupported) player.shuffle = !player.shuffle;
                             }
                         }
                     } 
@@ -433,10 +485,10 @@ Item {
                     }
                     
                     Text { 
-                        property string currentLoop: mediaCard.player ? mediaCard.player.loopState.toString().toLowerCase() : "none"
-                        text: (currentLoop === "1" || currentLoop === "track") ? "󰑘" : "󰑖"
-                        color: (currentLoop === "0" || currentLoop === "none") ? Colors.text : Colors.workspaceactive
-                        opacity: (currentLoop === "0" || currentLoop === "none") ? 0.5 : 1.0
+                        readonly property int currentLoop: mediaCard.player?.loopState ?? MprisLoopState.None
+                        text: currentLoop === MprisLoopState.Track ? "󰑘" : "󰑖"
+                        color: currentLoop === MprisLoopState.None ? Colors.text : Colors.workspaceactive
+                        opacity: currentLoop === MprisLoopState.None ? 0.5 : 1.0
                         font.pixelSize: 18 
                         
                         MouseArea { 
@@ -444,23 +496,20 @@ Item {
                             cursorShape: Qt.PointingHandCursor 
                             
                             onClicked: {
-                                if (!mediaCard.player) return;
-                                let nextState = "none";
-                                if (parent.currentLoop === "0" || parent.currentLoop === "none") {
-                                    nextState = "playlist";
-                                } else if (parent.currentLoop === "2" || parent.currentLoop === "playlist") {
-                                    nextState = "track";
-                                } else {
-                                    nextState = "none";
-                                }
-                                Quickshell.execDetached({ command: ["playerctl", "loop", nextState] });
+                                const player = mediaCard.player;
+                                if (!player?.canControl || !player.loopSupported) return;
+                                if (player.loopState === MprisLoopState.None) player.loopState = MprisLoopState.Playlist;
+                                else if (player.loopState === MprisLoopState.Playlist) player.loopState = MprisLoopState.Track;
+                                else player.loopState = MprisLoopState.None;
                             }
                         }
                     }
                 }
 
                 Text {
-                    id: timeLabel
+                    text: mediaCard.player
+                        ? mediaCard.formatTime(mediaCard.position) + " / " + mediaCard.formatTime(mediaCard.duration)
+                        : ""
                     Layout.fillWidth: true
                     color: Colors.text
                     opacity: 0.6
@@ -479,14 +528,16 @@ Item {
 
             RowLayout {
                 id: quickSettings
+                visible: SettingsService.enableQuickSettings
                 Layout.fillWidth: true
-                Layout.preferredHeight: 46 
+                Layout.preferredHeight: 46
                 Layout.maximumHeight: 46
                 spacing: 10
                 
-                property bool btOn: Bluetooth.defaultAdapter.enabled
+                property bool hasBtAdapter: Bluetooth.defaultAdapter !== null
+                property bool btOn: hasBtAdapter && Bluetooth.defaultAdapter.state === BluetoothAdapterState.Enabled
+                property bool btChanging: hasBtAdapter && (Bluetooth.defaultAdapter.state === BluetoothAdapterState.Enabling || Bluetooth.defaultAdapter.state === BluetoothAdapterState.Disabling)
                 property bool caffeineOn: false
-                property bool gameOn: false
                 property bool netOn: Networking.connectivity === NetworkConnectivity.Full
                 property bool wifiOn: Networking.wifiEnabled && Networking.wifiHardwareEnabled
                 
@@ -505,7 +556,7 @@ Item {
                 property bool isActive: hasWifi ? wifiOn : netOn
 
                 // 💡 Network / Wi-Fi Toggle with Split Button & Arrow
-                Rectangle { 
+                Rectangle {
                     Layout.fillWidth: true; Layout.fillHeight: true; radius: 12
                     color: quickSettings.isActive ? Colors.workspaceactive : "transparent"
                     border.color: quickSettings.isActive ? "transparent" : Colors.border; 
@@ -590,7 +641,8 @@ Item {
                 }
 
                 // 💡 Bluetooth Toggle with Split Button & Arrow
-                Rectangle { 
+                Rectangle {
+                    enabled: SettingsService.enableBluetooth
                     Layout.fillWidth: true; Layout.fillHeight: true; radius: 12
                     color: quickSettings.btOn ? Colors.workspaceactive : "transparent"
                     border.color: quickSettings.btOn ? "transparent" : Colors.border; border.width: quickSettings.btOn ? 0 : 2
@@ -604,19 +656,35 @@ Item {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             
-                            Text { 
+                            Item {
                                 anchors.centerIn: parent
-                                text: quickSettings.btOn ? "󰂯" : "󰂲"
-                                color: quickSettings.btOn ? Colors.background : Colors.text
-                                opacity: quickSettings.btOn ? 1.0 : 0.7
-                                font.pixelSize: 20 
+                                anchors.horizontalCenterOffset: 2
+                                width: 24
+                                height: 24
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: quickSettings.btOn ? "󰂯" : "󰂲"
+                                    color: quickSettings.btOn ? Colors.background : Colors.text
+                                    opacity: quickSettings.btOn ? 1.0 : 0.7
+                                    font.pixelSize: 20
+                                }
+
+                                Text {
+                                    visible: !quickSettings.hasBtAdapter
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    text: "󰅖"
+                                    color: Colors.text
+                                    font.pixelSize: 11
+                                }
                             }
                             
                             MouseArea {
                                 anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                enabled: quickSettings.hasBtAdapter && !quickSettings.btChanging
                                 onClicked: {
-                                    quickSettings.btOn = !quickSettings.btOn;
-                                    Quickshell.execDetached({ command: ["rfkill", quickSettings.btOn ? "unblock" : "block", "bluetooth"] });
+                                    Bluetooth.defaultAdapter.enabled = !Bluetooth.defaultAdapter.enabled;
                                 }
                             }
                         }
@@ -656,7 +724,7 @@ Item {
                     }
                 }
                 
-                Rectangle { 
+                Rectangle {
                     Layout.fillWidth: true; Layout.fillHeight: true; radius: 12
                     color: quickSettings.caffeineOn ? Colors.workspaceactive : "transparent"
                     border.color: quickSettings.caffeineOn ? "transparent" : Colors.border; border.width: quickSettings.caffeineOn ? 0 : 2
@@ -674,6 +742,7 @@ Item {
                 }
                 // 💡 Night Light Toggle with Split Button & Arrow
                 Rectangle { 
+                    enabled: SettingsService.enableNightLight
                     Layout.fillWidth: true; Layout.fillHeight: true; radius: 12
                     color: quickSettings.nlOn ? Colors.workspaceactive : "transparent"
                     border.color: quickSettings.nlOn ? "transparent" : Colors.border; border.width: quickSettings.nlOn ? 0 : 2
@@ -743,19 +812,18 @@ Item {
                         }
                     }
                 }
-                Rectangle { 
+                Rectangle {
                     Layout.fillWidth: true; Layout.fillHeight: true; radius: 12
-                    color: quickSettings.gameOn ? Colors.workspaceactive : "transparent"
-                    border.color: quickSettings.gameOn ? "transparent" : Colors.border; border.width: quickSettings.gameOn ? 0 : 2
+                    color: GameModeService.active ? Colors.workspaceactive : "transparent"
+                    border.color: GameModeService.active ? "transparent" : Colors.border
+                    border.width: GameModeService.active ? 0 : 2
                     
-                    Text { anchors.centerIn: parent; text: "󰊴"; color: quickSettings.gameOn ? Colors.background : Colors.text; opacity: quickSettings.gameOn ? 1.0 : 0.7; font.pixelSize: 20 }
+                    Text { anchors.centerIn: parent; text: "󰊴"; color: GameModeService.active ? Colors.background : Colors.text; opacity: GameModeService.active ? 1.0 : 0.7; font.pixelSize: 20 }
                     
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            quickSettings.gameOn = !quickSettings.gameOn;
-                            Quickshell.execDetached({ command: ["bash", "-c", "bash ~/.config/Ax-Shell/scripts/gamemode.sh"] });
-                        }
+                        enabled: !GameModeService.busy
+                        onClicked: GameModeService.toggle()
                     }
                 }
             }
@@ -763,8 +831,8 @@ Item {
             Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                active: !root.showBluetoothMenu && !root.showNetworkMenu && !root.showNightLightMenu
-                visible: status === Loader.Ready
+                active: SettingsService.enableDashboardCalendar && !root.showBluetoothMenu && !root.showNetworkMenu && !root.showNightLightMenu
+                visible: SettingsService.enableDashboardCalendar && status === Loader.Ready
                 
                 sourceComponent: Component {
                     DashboardCalendar {}
@@ -774,7 +842,7 @@ Item {
             Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                active: root.showBluetoothMenu
+                active: root.showBluetoothMenu && root.enableBluetooth
                 visible: status === Loader.Ready
                 
                 sourceComponent: Component {
@@ -799,8 +867,8 @@ Item {
             Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                active: root.showNightLightMenu
-                visible: status === Loader.Ready
+                active: root.showNightLightMenu && SettingsService.enableNightLight
+                visible: SettingsService.enableNightLight && status === Loader.Ready
                 
                 sourceComponent: Component {
                     NightLightMenu {
@@ -814,9 +882,11 @@ Item {
         ColumnLayout {
             Layout.preferredWidth: 260
             Layout.fillHeight: true
+            visible: root.showSystemStats || root.showNetworkMonitor
             spacing: 15
 
             Rectangle {
+                visible: root.showSystemStats
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 color: "transparent"
@@ -894,6 +964,7 @@ Item {
             // Network Monitor Card
             Rectangle {
                 id: netCard
+                visible: root.showNetworkMonitor
                 Layout.fillWidth: true
                 Layout.preferredHeight: 130
                 color: "transparent"
@@ -903,64 +974,59 @@ Item {
                 
                 property real upSpeed: 0
                 property real downSpeed: 0
-                property var lastBytes: [0, 0, Date.now()]
+                property var lastSample: null
                 property var history: [0, 0, 0, 0, 0, 0, 0, 0]
 
-                Process {
-                    id: netProc
-                    command: ["python3", "-c", "
-with open('/proc/net/dev', 'r') as f:
-    for line in f:
-        if 'eth0:' in line:
-            parts = line.split()
-            print(parts[1], parts[9])
-            break
-"]
-                    stdout: StdioCollector {
-                        onStreamFinished: {
-                            let parts = text.trim().split(/\s+/);
-                            if (parts.length === 2) {
-                                let rx = parseInt(parts[0]) || 0;
-                                let tx = parseInt(parts[1]) || 0;
-                                let now = Date.now();
-                                
-                                let prevRx = netCard.lastBytes[0];
-                                let prevTx = netCard.lastBytes[1];
-                                let prevTime = netCard.lastBytes[2];
-                                
-                                if (prevRx > 0 && prevTime > 0) {
-                                    let dt = (now - prevTime) / 1000.0;
-                                    if (dt > 0) {
-                                        let rxDiff = Math.max(0, rx - prevRx) * 8;
-                                        let txDiff = Math.max(0, tx - prevTx) * 8;
-                                        
-                                        netCard.downSpeed = (rxDiff / dt) / 1000000; 
-                                        netCard.upSpeed = (txDiff / dt) / 1000000;   
-                                        
-                                        let h = netCard.history;
-                                        h.shift();
-                                        h.push(netCard.downSpeed);
-                                        netCard.history = h;
-                                        netCanvas.requestPaint();
-                                    }
-                                }
-                                netCard.lastBytes = [rx, tx, now];
-                            }
+                FileView {
+                    id: netRoute
+                    path: "/proc/net/route"
+                    onLoaded: netStats.reload()
+                }
+
+                FileView {
+                    id: netStats
+                    path: "/proc/net/dev"
+                    onLoaded: {
+                        const device = Networking.devices.values.find(entry => entry.connected
+                            && !/^(lo$|docker|veth|br-)/.test(entry.name));
+                        const defaultRoute = device ? null : netRoute.text().split("\n").slice(1)
+                            .map(line => line.trim().split(/\s+/))
+                            .find(fields => fields[1] === "00000000" && (parseInt(fields[3], 16) & 1));
+                        const interfaceName = device?.name ?? defaultRoute?.[0];
+                        const line = interfaceName ? text().split("\n")
+                            .find(line => line.split(":", 1)[0].trim() === interfaceName) : null;
+                        if (!line) {
+                            netCard.lastSample = null;
+                            netCard.downSpeed = 0;
+                            netCard.upSpeed = 0;
+                            return;
                         }
+
+                        const counters = line.slice(line.indexOf(":") + 1).trim().split(/\s+/).map(Number);
+                        const sample = { device: interfaceName, rx: counters[0], tx: counters[8], time: Date.now() };
+                        const previous = netCard.lastSample;
+                        if (!Number.isFinite(sample.rx) || !Number.isFinite(sample.tx)) return;
+                        netCard.lastSample = sample;
+                        if (!previous || previous.device !== sample.device || previous.time >= sample.time) {
+                            netCard.downSpeed = 0;
+                            netCard.upSpeed = 0;
+                            return;
+                        }
+
+                        const elapsed = (sample.time - previous.time) / 1000;
+                        netCard.downSpeed = Math.max(0, sample.rx - previous.rx) * 8 / elapsed / 1000000;
+                        netCard.upSpeed = Math.max(0, sample.tx - previous.tx) * 8 / elapsed / 1000000;
+                        if (netCard.history.some(value => value !== netCard.downSpeed))
+                            netCard.history = netCard.history.slice(1).concat(netCard.downSpeed);
                     }
                 }
 
                 Timer {
-                    interval: 1000
-                    running: root.isOpen
+                    interval: SettingsService.networkInterval
+                    running: root.isOpen && root.showNetworkMonitor
                     repeat: true
                     triggeredOnStart: true
-                    onTriggered: {
-                        netProc.running = false;
-                        Qt.callLater(() => {
-                            if (root.isOpen) netProc.running = true;
-                        });
-                    }
+                    onTriggered: netRoute.reload()
                 }
 
                 ColumnLayout {
@@ -979,44 +1045,34 @@ with open('/proc/net/dev', 'r') as f:
                     Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        Canvas {
-                            id: netCanvas
+                        Shape {
+                            id: networkGraph
                             anchors.fill: parent
-                            property color graphLine: Colors.workspaceactive
-                            property color graphFill: Qt.rgba(Colors.workspaceactive.r, Colors.workspaceactive.g, Colors.workspaceactive.b, 0.2)
-                            
-                            onPaint: {
-                                var ctx = getContext("2d");
-                                ctx.clearRect(0, 0, width, height);
-                                
-                                let h = netCard.history;
-                                if (!h || h.length === 0) return;
-                                
-                                let maxVal = Math.max(...h, 0.5); 
-                                let stepX = width / Math.max(1, h.length - 1);
-                                
-                                ctx.beginPath();
-                                ctx.moveTo(0, height);
-                                for (let i = 0; i < h.length; i++) {
-                                    let x = i * stepX;
-                                    let y = height - (h[i] / maxVal) * (height - 5);
-                                    if (i === 0) ctx.lineTo(x, y);
-                                    else ctx.lineTo(x, y);
+                            clip: true
+
+                            readonly property var points: {
+                                const history = netCard.history;
+                                const maxValue = Math.max(0.5, ...history);
+                                const step = width / Math.max(1, history.length - 1);
+                                return history.map((value, index) =>
+                                    Qt.point(index * step, height - value / maxValue * (height - 5)));
+                            }
+
+                            ShapePath {
+                                strokeColor: "transparent"
+                                fillColor: Colors.alpha(Colors.workspaceactive, 0.2)
+                                PathPolyline {
+                                    path: [Qt.point(0, networkGraph.height), ...networkGraph.points,
+                                        Qt.point(networkGraph.width, networkGraph.height),
+                                        Qt.point(0, networkGraph.height)]
                                 }
-                                ctx.lineTo(width, height);
-                                ctx.fillStyle = graphFill;
-                                ctx.fill();
-                                
-                                ctx.beginPath();
-                                for (let i = 0; i < h.length; i++) {
-                                    let x = i * stepX;
-                                    let y = height - (h[i] / maxVal) * (height - 5);
-                                    if (i === 0) ctx.moveTo(x, y);
-                                    else ctx.lineTo(x, y);
-                                }
-                                ctx.strokeStyle = graphLine;
-                                ctx.lineWidth = 2;
-                                ctx.stroke();
+                            }
+
+                            ShapePath {
+                                strokeColor: Colors.workspaceactive
+                                strokeWidth: 2
+                                fillColor: "transparent"
+                                PathPolyline { path: networkGraph.points }
                             }
                         }
                     }
@@ -1035,13 +1091,42 @@ with open('/proc/net/dev', 'r') as f:
         ColumnLayout {
             Layout.preferredWidth: 64
             Layout.fillHeight: true
-            spacing: 12
+            spacing: 8
+
+            ToolButton {
+                id: settingsButton
+                Layout.alignment: Qt.AlignRight
+                implicitWidth: 24
+                implicitHeight: 24
+                padding: 0
+                hoverEnabled: true
+                Accessible.name: "Open Settings"
+                ToolTip.visible: hovered && !GameModeService.active
+                ToolTip.delay: 500
+                ToolTip.text: "Settings"
+                onClicked: root.openSettingsRequested()
+                anchors.horizontalCenter: parent.horizontalCenter
+
+                contentItem: Text {
+                    text: ""
+                    color: Colors.text
+                    font.pixelSize: 13
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+
+                background: Rectangle {
+                    radius: 6
+                    color: Colors.alpha(Colors.text, settingsButton.down ? 0.18
+                        : settingsButton.hovered || settingsButton.activeFocus ? 0.10 : 0)
+                }
+            }
 
             // 1. Brightness Capsule Pod
             Rectangle {
                 Layout.alignment: Qt.AlignHCenter
                 Layout.fillWidth: true
-                Layout.preferredHeight: 180
+                Layout.preferredHeight: 160
                 radius: 22
                 color: "transparent"
                 border.color: Colors.border
@@ -1055,7 +1140,7 @@ with open('/proc/net/dev', 'r') as f:
                     height: (parent.height - 4) * (bSlider.value / 100)
                     radius: 20
                     color: Qt.rgba(Colors.workspaceactive.r, Colors.workspaceactive.g, Colors.workspaceactive.b, 0.15)
-                    Behavior on height { NumberAnimation { duration: 100 } }
+                    Behavior on height { enabled: !GameModeService.active; NumberAnimation { duration: 100 } }
                 }
 
                 ColumnLayout {
@@ -1086,8 +1171,7 @@ with open('/proc/net/dev', 'r') as f:
                             from: 0; to: 100; stepSize: 1
                             
                             onMoved: {
-                                let val = Math.round(value);
-                                setBrightness.command = ["ddcutil", "-b", "7", "--noverify", "setvcp", "10", val.toString()];
+                                root.setMonitorBrightness(value);
                             }
 
                             MouseArea {
@@ -1096,7 +1180,7 @@ with open('/proc/net/dev', 'r') as f:
                                 onWheel: (wheel) => {
                                     let delta = wheel.angleDelta.y > 0 ? 5 : -5;
                                     bSlider.value = Math.min(100, Math.max(0, bSlider.value + delta));
-                                    setBrightness.command = ["ddcutil", "-b", "7", "--noverify", "setvcp", "10", Math.round(bSlider.value).toString()];
+                                    root.setMonitorBrightness(bSlider.value);
                                     wheel.accepted = true;
                                 }
                             }
@@ -1147,7 +1231,7 @@ with open('/proc/net/dev', 'r') as f:
                     height: (parent.height - 4) * ((AudioService.sink?.audio?.muted ? 0 : (AudioService.sink?.audio?.volume ?? 0)))
                     radius: 20
                     color: Qt.rgba(Colors.workspaceactive.r, Colors.workspaceactive.g, Colors.workspaceactive.b, 0.15)
-                    Behavior on height { NumberAnimation { duration: 100 } }
+                    Behavior on height { enabled: !GameModeService.active; NumberAnimation { duration: 100 } }
                 }
 
                 ColumnLayout {
@@ -1191,41 +1275,12 @@ with open('/proc/net/dev', 'r') as f:
                                 }
                             }
 
-                            Canvas {
-                                id: volArcCanvas
+                            DashboardRing {
                                 anchors.fill: parent
-                                property color trackColor: Colors.border
-                                property color progressColor: Colors.workspaceactive
-                                property real progress: AudioService.sink?.audio?.volume ?? 0
-
-                                onPaint: {
-                                    var ctx = getContext("2d");
-                                    ctx.clearRect(0, 0, width, height);
-                                    if (AudioService.sink?.audio?.muted) return;
-
-                                    let cx = width / 2;
-                                    let cy = height / 2;
-                                    let r = width / 2 - 2;
-
-                                    ctx.beginPath();
-                                    ctx.arc(cx, cy, r, Math.PI * 0.75, Math.PI * 0.25);
-                                    ctx.strokeStyle = trackColor;
-                                    ctx.lineWidth = 3;
-                                    ctx.lineCap = "round";
-                                    ctx.stroke();
-
-                                    ctx.beginPath();
-                                    ctx.arc(cx, cy, r, Math.PI * 0.75, Math.PI * 0.75 + (progress * Math.PI * 1.5));
-                                    ctx.strokeStyle = progressColor;
-                                    ctx.lineWidth = 3;
-                                    ctx.lineCap = "round";
-                                    ctx.stroke();
-                                }
-                                Connections {
-                                    target: AudioService.sink?.audio
-                                    function onVolumeChanged() { volArcCanvas.requestPaint() }
-                                    function onMutedChanged() { volArcCanvas.requestPaint() }
-                                }
+                                visible: !(AudioService.sink?.audio?.muted ?? false)
+                                progress: AudioService.sink?.audio?.volume ?? 0
+                                lineWidth: 3
+                                inset: 2
                             }
                         }
 
@@ -1273,41 +1328,12 @@ with open('/proc/net/dev', 'r') as f:
                                 }
                             }
 
-                            Canvas {
-                                id: micArcCanvas
+                            DashboardRing {
                                 anchors.fill: parent
-                                property color trackColor: Colors.border
-                                property color progressColor: Colors.workspaceactive
-                                property real progress: AudioService.source?.audio?.volume ?? 0
-
-                                onPaint: {
-                                    var ctx = getContext("2d");
-                                    ctx.clearRect(0, 0, width, height);
-                                    if (AudioService.source?.audio?.muted) return;
-
-                                    let cx = width / 2;
-                                    let cy = height / 2;
-                                    let r = width / 2 - 2;
-
-                                    ctx.beginPath();
-                                    ctx.arc(cx, cy, r, Math.PI * 0.75, Math.PI * 0.25);
-                                    ctx.strokeStyle = trackColor;
-                                    ctx.lineWidth = 3;
-                                    ctx.lineCap = "round";
-                                    ctx.stroke();
-
-                                    ctx.beginPath();
-                                    ctx.arc(cx, cy, r, Math.PI * 0.75, Math.PI * 0.75 + (progress * Math.PI * 1.5));
-                                    ctx.strokeStyle = progressColor;
-                                    ctx.lineWidth = 3;
-                                    ctx.lineCap = "round";
-                                    ctx.stroke();
-                                }
-                                Connections {
-                                    target: AudioService.source?.audio
-                                    function onVolumeChanged() { micArcCanvas.requestPaint() }
-                                    function onMutedChanged() { micArcCanvas.requestPaint() }
-                                }
+                                visible: !(AudioService.source?.audio?.muted ?? false)
+                                progress: AudioService.source?.audio?.volume ?? 0
+                                lineWidth: 3
+                                inset: 2
                             }
                         }
 
@@ -1329,31 +1355,28 @@ with open('/proc/net/dev', 'r') as f:
 
     Process {
         id: getBrightness
-        command: ["python3", "-c", "
-import subprocess
-try:
-    res = subprocess.run(['ddcutil', '-b', '7', 'getvcp', '10', '--brief'], capture_output=True, text=True, timeout=3)
-    parts = res.stdout.strip().split()
-    if len(parts) >= 4:
-        print(int(parts[3]))
-    else:
-        print(0)
-except Exception:
-    print(0)
-"]
-        running: root.isOpen 
-        stdout: StdioCollector {
-            onStreamFinished: {
-                let val = parseInt(text.trim());
-                if (!isNaN(val)) {
-                    bSlider.value = val;
-                }
+        property string bus: ""
+        property var mapping: null
+        command: ["ddcutil", "-b", bus, "getvcp", "10", "--brief"]
+        stdout: StdioCollector { id: brightnessOutput }
+
+        onExited: exitCode => {
+            if (!root.isOpen) return;
+            if (mapping !== MonitorBrightness.buses || bus !== root.brightnessBus) {
+                Qt.callLater(root.readBrightness);
+                return;
             }
+            if (exitCode !== 0) {
+                MonitorBrightness.forgetBus(root.targetScreen.name, bus);
+                return;
+            }
+
+            const value = Number.parseInt(brightnessOutput.text.trim().split(/\s+/)[3]);
+            if (Number.isFinite(value)) bSlider.value = value;
         }
     }
 
     Process {
         id: setBrightness
-        running: command.length > 0
     }
 }

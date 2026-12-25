@@ -42,7 +42,7 @@ Item {
             
             // 💡 UPDATED: 100% Marker Line - Hover and Click behaviors added
             Rectangle {
-                x: (1.0 / control.to) * parent.width - (width / 2)
+                x: (0.99 / control.to) * parent.width - (width / 2)
                 y: -4
                 z: 5 // Makes sure it sits above the track
                 width: 4
@@ -61,11 +61,13 @@ Item {
             implicitHeight: 14
             radius: 7
             color: control.pressed ? Colors.workspaceactive 
-                                   : (control.hovered ? Colors.workspaceactive : Colors.text)
+                                   : (control.hovered ? Colors.workspaceactive : Colors.background)
+            border.color: Colors.workspaceactive 
+                                        
             scale: (control.hovered || control.pressed) ? 1.25 : 1.0
             
-            Behavior on color { ColorAnimation { duration: 150 } }
-            Behavior on scale { NumberAnimation { duration: 150; easing.type: Easing.OutBack } }
+            Behavior on color { enabled: !GameModeService.active; ColorAnimation { duration: 150 } }
+            Behavior on scale { enabled: !GameModeService.active; NumberAnimation { duration: 150; easing.type: Easing.OutBack } }
         }
     }
     

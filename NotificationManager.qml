@@ -11,6 +11,7 @@ Singleton {
     id: root
 
     component Notif: QtObject {
+        id: entry
         required property int id
         property Notification notification
         property list<var> actions: notification?.actions.map(action => ({
@@ -28,7 +29,13 @@ Singleton {
         property int historyPriority: 0
         property string replaceKey: ""
         property var localActionHandlers: ({})
-        property Timer timer
+        property int popupDuration: -1
+        property double popupStartedAt: 0
+        property double popupHoveredSince: 0
+        readonly property double popupDeadline: {
+            const duration = root.popupTimeout(entry);
+            return duration > 0 ? popupStartedAt + duration : 0;
+        }
 
         property string cachedAppIcon: ""
         property string cachedImage: ""
@@ -53,20 +60,14 @@ Singleton {
                         cachedImage = cachedData;
                     });
                 }
-
-                notification.closed.connect(function (reason) {
-                    if (reason === 3) {
-                        root.discardNotification(id);
-                    }
-                });
             }
         }
 
-        Component.onDestruction: {
-            if (timer) {
-                timer.stop();
-                timer.destroy();
-                timer = null;
+        property Connections notificationConnections: Connections {
+            target: entry.notification
+            function onClosed(reason) {
+                if (reason === NotificationCloseReason.CloseRequested)
+                    root.discardNotification(entry.id, reason);
             }
         }
     }
@@ -90,55 +91,34 @@ Singleton {
         };
     }
 
-    component NotifTimer: Timer {
-        required property int id
-        property bool isPaused: false
-        property real startTime: Date.now()
-
-        property var suspendConnections: Connections {
-            target: SuspendManager
-            function onWakingUp() {
-                if (!isPaused) {
-                    wakeStartTimer.restart();
-                }
-            }
-        }
-
-        property var wakeStartTimer: Timer {
-            id: wakeStartTimer
-            interval: 1000
-            repeat: false
-            onTriggered: if (!isPaused) parent.start()
-        }
-
-        running: !isPaused && !SuspendManager.isSuspending && interval > 0
-        onTriggered: root.timeoutNotification(id)
-
-        function pause() {
-            isPaused = true;
-            stop();
-        }
-
-        function resume() {
-            isPaused = false;
-            if (!SuspendManager.isSuspending && interval > 0) {
-                start();
-            }
-        }
-    }
-
-    property bool silent: false
+    readonly property bool silent: SettingsService.doNotDisturb || GameModeService.active
     property list<Notif> list: []
+    property int maxLiveNotifications: 200
+    property int maxPopupNotifications: SettingsService.notificationPopupLimit
     property var popupList: list.filter(notif => notif.popup)
-    property bool popupInhibited: silent
+    property bool popupInhibited: silent || !SettingsService.enableNotificationPopups
+    onPopupInhibitedChanged: if (popupInhibited) hideAllPopups()
+
     property var totalCounts: ({}) 
 
     Component { id: notifComponent; Notif {} }
-    Component { id: notifTimerComponent; NotifTimer {} }
+
+    Timer {
+        interval: 200
+        repeat: true
+        running: root.popupList.some(notif => notif.popupDeadline > 0 && !notif.popupHoveredSince)
+        onTriggered: {
+            const now = Date.now();
+            const expired = root.popupList.filter(notif => !notif.popupHoveredSince
+                && notif.popupDeadline > 0 && notif.popupDeadline <= now);
+            expired.forEach(notif => notif.popup = false);
+        }
+    }
 
     // 💡 THE FIX 1: Native async settings cache instead of FileView!
     Settings {
         id: notifSettings
+        location: "file://" + (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/quickshell/notification-history.ini"
         category: "CaelestiaNotifications"
         property string cachedJSON: "[]"
     }
@@ -147,14 +127,28 @@ Singleton {
     Timer {
         id: saveDebounce
         interval: 1000 // Waits 1 second after the LAST notification to stringify/save
-        onTriggered: {
-            const limitedList = limitNotificationsPerSummary(root.list);
-            notifSettings.cachedJSON = stringifyList(limitedList);
+        onTriggered: root.persistNotifications()
+    }
+
+    Connections {
+        target: SettingsService
+        function onCacheNotificationsChanged() {
+            saveDebounce.stop();
+            root.persistNotifications();
+        }
+        function onEnableNotificationPopupsChanged() {
+            if (!SettingsService.enableNotificationPopups) root.hideAllPopups();
         }
     }
 
+    function persistNotifications() {
+        notifSettings.cachedJSON = SettingsService.cacheNotifications
+            ? stringifyList(limitNotificationsPerSummary(root.list)) : "[]";
+        notifSettings.sync();
+    }
+
     function saveNotifications() {
-        saveDebounce.restart();
+        if (SettingsService.cacheNotifications) saveDebounce.restart();
     }
 
     function stringifyList(list) {
@@ -176,9 +170,63 @@ Singleton {
             "replaceKey": json.replaceKey || "",
             "cachedAppIcon": json.cachedAppIcon || "",
             "cachedImage": json.cachedImage || "",
-            "isCached": json.isCached || true,
+            "isCached": json.isCached ?? false,
             "popup": false 
         });
+    } 
+
+    function trimLiveNotifications() {
+        while (root.list.length > root.maxLiveNotifications) {
+            var oldestIndex = 0;
+            for (var i = 1; i < root.list.length; i++) {
+                if (root.list[i].time < root.list[oldestIndex].time) {
+                    oldestIndex = i;
+                }
+            }
+
+            const oldest = root.list[oldestIndex];
+            root.list.splice(oldestIndex, 1);
+            destroyNotification(oldest, NotificationCloseReason.Expired);
+        }
+        triggerListChange();
+    }
+
+    function appendNotification(notif) {
+        if (!notif) return;
+        root.list = [...root.list, notif];
+        trimLiveNotifications();
+    }
+
+    function popupTimeout(notif) {
+        if (notif.notification) {
+            if (notif.notification.urgency === NotificationUrgency.Critical) return 0;
+            if (notif.notification.expireTimeout >= 0) return notif.notification.expireTimeout;
+        }
+        return notif.popupDuration >= 0 ? notif.popupDuration : SettingsService.notificationDuration;
+    }
+
+    function showPopup(notif, interval) {
+        if (!notif || root.popupInhibited) return;
+
+        notif.popupDuration = interval;
+        notif.popupStartedAt = Date.now();
+        notif.popup = true;
+
+        const activePopups = root.list.filter(item => item && item.popup);
+        activePopups.sort((a, b) => b.time - a.time);
+        for (let i = root.maxPopupNotifications; i < activePopups.length; i++) {
+            activePopups[i].popup = false;
+        }
+    }
+
+    function setPopupHovered(notif, hovered) {
+        if (!notif?.popup) return;
+        if (hovered && !notif.popupHoveredSince) {
+            notif.popupHoveredSince = Date.now();
+        } else if (!hovered && notif.popupHoveredSince) {
+            notif.popupStartedAt += Date.now() - notif.popupHoveredSince;
+            notif.popupHoveredSince = 0;
+        }
     }
 
     function limitNotificationsPerSummary(notifications) {
@@ -199,9 +247,14 @@ Singleton {
     }
 
     function loadNotifications() {
+        if (!SettingsService.cacheNotifications) {
+            persistNotifications();
+            return;
+        }
         try {
             const data = JSON.parse(notifSettings.cachedJSON === "" ? "[]" : notifSettings.cachedJSON);
             root.list = data.map(jsonToNotif);
+            trimLiveNotifications();
             
             let maxId = 0;
             root.list.forEach(notif => {
@@ -268,7 +321,6 @@ Singleton {
     signal notify(notification: var)
     signal discard(id: var)
     signal discardAll
-    signal timeout(id: var)
 
     NotificationServer {
         id: notifServer
@@ -284,6 +336,7 @@ Singleton {
         inlineReplySupported: true
         
         onNotification: notification => {
+            if (!SettingsService.enableNotifications) return;
             if (!notification || (!notification.summary && !notification.body)) return;
 
             notification.tracked = true;
@@ -293,24 +346,16 @@ Singleton {
                 "time": Date.now()
             });
 
-            Qt.callLater(() => {
-                root.list = [...root.list, newNotifObject];
-                // saveNotifications(); if i want to persist server notifications on restart, uncomment this line. but for now, we don't want to persist them.
-            });
-
-            if (!root.popupInhibited) {
-                newNotifObject.popup = true;
-                newNotifObject.timer = notifTimerComponent.createObject(root, {
-                    "id": newNotifObject.id,
-                    "interval": notification.expireTimeout < 0 ? 5000 : notification.expireTimeout
-                });
-            }
+            appendNotification(newNotifObject);
+            showPopup(newNotifObject, notification.expireTimeout);
+            saveNotifications();
 
             root.notify(newNotifObject);
         }
     }
 
     function notifyInternal(options) {
+        if (!SettingsService.enableNotifications) return null;
         if (!options || (!options.summary && !options.body)) return null;
 
         if (options.replaceKey) {
@@ -332,33 +377,56 @@ Singleton {
             "historyPriority": options.historyPriority || 0,
             "replaceKey": options.replaceKey || "",
             "localActionHandlers": options.actionHandlers || {},
-            "popup": !root.popupInhibited && options.popup !== false,
             "isCached": false
         });
 
-        if (newNotifObject.popup) {
-            newNotifObject.timer = notifTimerComponent.createObject(root, {
-                "id": newNotifObject.id,
-                "interval": options.expireTimeout || 5000
-            });
+        appendNotification(newNotifObject);
+        if (!root.popupInhibited && options.popup !== false) {
+            showPopup(newNotifObject, options.expireTimeout ?? SettingsService.notificationDuration);
         }
-
-        root.list = [...root.list, newNotifObject];
-        // saveNotifications(); if i want to persist server notifications on restart, uncomment this line. but for now, we don't want to persist them.
+        saveNotifications();
         root.notify(newNotifObject);
         return newNotifObject;
     }
 
-    function discardNotification(id) {
+    function focusNotificationApp(appName) {
+        if (!appName) return;
+
+        const safeName = appName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, ".*");
+        const focusCommand = "hl.dsp.focus({ window = 'class:(?i).*" + safeName + ".*' })";
+        Quickshell.execDetached({ command: ["hyprctl", "dispatch", focusCommand] });
+    }
+
+    function sendInlineReply(id, text) {
+        if (!text || !text.trim()) return;
+
+        Quickshell.execDetached({
+            command: [
+                "dbus-send", "--session", "--type=signal", "/",
+                "org.freedesktop.Notifications.NotificationReplied",
+                "uint32:" + id,
+                "string:" + text
+            ]
+        });
+    }
+
+    function destroyNotification(notif, reason = NotificationCloseReason.Dismissed) {
+        if (!notif) return;
+        if (notif.notification?.tracked) {
+            if (reason === NotificationCloseReason.Expired) notif.notification.expire();
+            if (reason === NotificationCloseReason.Dismissed) notif.notification.dismiss();
+        }
+        notif.destroy();
+    }
+
+    function discardNotification(id, reason = NotificationCloseReason.Dismissed) {
         const index = root.list.findIndex(notif => notif.id === id);
-        const notifServerIndex = notifServer.trackedNotifications.values.findIndex(notif => notif.id + root.idOffset === id);
         if (index !== -1) {
+            const removedNotif = root.list[index];
             root.list.splice(index, 1);
             triggerListChange();
-            // saveNotifications(); if i want to persist server notifications on restart, uncomment this line. but for now, we don't want to persist them.
-        }
-        if (notifServerIndex !== -1) {
-            notifServer.trackedNotifications.values[notifServerIndex].dismiss();
+            destroyNotification(removedNotif, reason);
+            saveNotifications();
         }
         root.discard(id);
     }
@@ -373,52 +441,23 @@ Singleton {
         const removedCount = root.list.length - newList.length;
 
         if (removedCount > 0) {
+            const removedNotifications = root.list.filter(notif => idsMap[notif.id]);
             root.list = newList;
             triggerListChange();
-            // saveNotifications(); if i want to persist server notifications on restart, uncomment this line. but for now, we don't want to persist them.
+            removedNotifications.forEach(notif => destroyNotification(notif));
+            saveNotifications();
         }
 
-        ids.forEach(id => {
-            const notifServerIndex = notifServer.trackedNotifications.values.findIndex(notif => notif.id + root.idOffset === id);
-            if (notifServerIndex !== -1) {
-                notifServer.trackedNotifications.values[notifServerIndex].dismiss();
-            }
-            root.discard(id);
-        });
+        ids.forEach(id => root.discard(id));
     }
 
     function discardAllNotifications() {
+        const removedNotifications = root.list.slice();
         root.list = [];
         triggerListChange();
-        // saveNotifications(); if i want to persist server notifications on restart, uncomment this line. but for now, we don't want to persist them.
-        notifServer.trackedNotifications.values.forEach(notif => { notif.dismiss(); });
+        removedNotifications.forEach(notif => destroyNotification(notif));
+        saveNotifications();
         root.discardAll();
-    }
-
-    signal timeoutWithAnimation(id: var)
-
-    Timer {
-        id: timeoutAnimationTimer
-        interval: 350
-        running: false
-        repeat: false
-        property int notificationId: -1
-        onTriggered: {
-            const index = root.list.findIndex(notif => notif.id === notificationId);
-            if (index !== -1 && root.list[index] != null) root.list[index].popup = false;
-            root.timeout(notificationId);
-        }
-    }
-
-    function timeoutNotification(id) {
-        root.timeoutWithAnimation(id);
-        timeoutAnimationTimer.notificationId = id;
-        timeoutAnimationTimer.restart();
-    }
-
-    function timeoutAll() {
-        root.popupList.forEach(notif => { root.timeout(notif.id); });
-        root.popupList.forEach(notif => { notif.popup = false; });
     }
 
     function attemptInvokeAction(id, notifIdentifier, autoDiscard = true) {
@@ -438,31 +477,8 @@ Singleton {
         if (autoDiscard) root.discardNotification(id);
     }
 
-    function pauseGroupTimers(appName) {
-        root.popupList.forEach(notif => { if (notif.appName === appName && notif.timer) notif.timer.pause(); });
-    }
-
-    function resumeGroupTimers(appName) {
-        root.popupList.forEach(notif => { if (notif.appName === appName && notif.timer) notif.timer.resume(); });
-    }
-
-    function pauseAllTimers() {
-        root.popupList.forEach(notif => { if (notif.timer) notif.timer.pause(); });
-    }
-
-    function resumeAllTimers() {
-        root.popupList.forEach(notif => { if (notif.timer) notif.timer.resume(); });
-    }
-
     function hideAllPopups() {
-        root.popupList.forEach(notif => {
-            notif.popup = false;
-            if (notif.timer) {
-                notif.timer.stop();
-                notif.timer.destroy();
-                notif.timer = null;
-            }
-        });
+        root.popupList.forEach(notif => notif.popup = false);
     }
 
     function triggerListChange() {
